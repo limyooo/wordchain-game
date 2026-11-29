@@ -8,5 +8,5 @@ variable "alert_email" {
 variable "monthly_budget_usd" {
   description = "Monthly AWS budget in USD"
   type        = number
-  default     = 1
+  default     = 5
 }

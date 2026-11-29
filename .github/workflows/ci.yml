@@ -1,5 +1,5 @@
-# CI：每次推送代码或者发 Pull Request，自动检查
-name: CI
+# CI/CD：推送代码后自动测试；推送到 main 且测试通过后，自动部署到 AWS
+name: CI/CD
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
 jobs:
   # ---------- 任务 1：跑 Python 测试 ----------
   test:
-    runs-on: ubuntu-latest # 在 GitHub 提供的一台 Linux 电脑上运行
+    runs-on: ubuntu-latest
     steps:
       - name: Check out code
         uses: actions/checkout@v6
@@ -17,7 +17,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: "3.12" # 和 Lambda 用的版本一样
+          python-version: "3.12"
           cache: pip
 
       - name: Install dependencies
@@ -46,4 +46,62 @@ jobs:
           echo placeholder > ../lambda.zip
           terraform init -backend=false
           terraform validate
+        working-directory: terraform
+
+  # ---------- 任务 3：自动部署到 AWS ----------
+  deploy:
+    needs: [test, terraform-check] # 前两个任务都通过了才开始
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' # 只在推送到 main 时部署
+    runs-on: ubuntu-latest
+    concurrency: deploy # 同一时间只能有一个部署在跑，后来的排队等
+
+    permissions:
+      id-token: write # 允许向 GitHub 申请 OIDC 身份证明
+      contents: read # 允许读取代码
+
+    env:
+      TF_VAR_alert_email: ${{ secrets.ALERT_EMAIL }} # 代替电脑上的 terraform.tfvars
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Build Lambda package
+        run: bash build.sh
+
+      - name: Log in to AWS with OIDC
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-2
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_wrapper: false # 让 terraform output 只输出纯文字，方便后面的步骤使用
+
+      - name: Terraform init
+        run: terraform init -input=false
+        working-directory: terraform
+
+      - name: Terraform plan
+        run: terraform plan -input=false -out=tfplan
+        working-directory: terraform
+
+      - name: Terraform apply
+        run: terraform apply -input=false tfplan
+        working-directory: terraform
+
+      - name: Smoke test
+        run: |
+          # 部署完打开一次首页，确认网站真的能访问
+          URL=$(terraform output -raw game_url)
+          echo "Checking $URL"
+          curl --fail --silent --show-error --retry 5 --retry-delay 5 "$URL/" > /dev/null
+          echo "Site is up: $URL"
         working-directory: terraform
