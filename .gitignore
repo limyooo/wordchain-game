@@ -18,3 +18,4 @@ rooms/
 .terraform
 *.tfstate
 *.tfstate.*
+terraform.tfvars
