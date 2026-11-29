@@ -4,6 +4,7 @@
 const API_BASE = "";
 const GRACE_MS = 2500;       // 倒计时到 0 后等一会儿再通知后端（后端有 2 秒余量）
 const ROOM_POLL_MS = 2000;   // 在房间里每 2 秒问一次服务器房间的状态
+const RELAY_POLL_MS = 1000;  // 接力模式每 1 秒问一次，轮流时等待感更明显
 const RING_CIRCUMFERENCE = 2 * Math.PI * 19; // 圆环周长，和 SVG 里的 r="19" 对应
 
 /* =========================================================
@@ -53,6 +54,10 @@ const api = {
   startRoom: (code) => request("POST", `/api/rooms/${code}/start`, {}),
   endRoom: (code) => request("POST", `/api/rooms/${code}/end`, {}),
   getLeaderboard: (code) => request("GET", `/api/rooms/${code}/leaderboard`),
+  // 接力模式
+  relayJoin: (code, nickname) => request("POST", `/api/rooms/${code}/relay/join`, { nickname }),
+  relayState: (code) => request("GET", `/api/rooms/${code}/relay`),
+  relayWord: (code, word) => request("POST", `/api/rooms/${code}/relay/word`, { word }),
 };
 
 async function request(method, path, body) {
@@ -94,6 +99,9 @@ const els = {
   results: $("results"), resultsBody: $("resultsBody"),
   modal: $("modal"), modalText: $("modalText"), modalOk: $("modalOk"), modalCancel: $("modalCancel"),
   sidebar: $("sidebar"), backdrop: $("backdrop"), btnMenu: $("btnMenu"), btnCloseMenu: $("btnCloseMenu"),
+  modeRelay: $("modeRelay"),
+  relay: $("relay"), relayBanner: $("relayBanner"), relayFeedback: $("relayFeedback"),
+  relayChain: $("relayChain"), relayPlayers: $("relayPlayers"),
 };
 const state = {
   sessions: [], currentId: null, sending: false,
@@ -108,6 +116,12 @@ const state = {
   roomCode: null,
   isHost: false,
   pollId: null,
+  // 接力模式
+  mode: null,          // null（单人或普通房间）/ "relay"
+  relayCode: null,
+  relayPollId: null,
+  relayTurnKey: null,  // 用来判断“是不是换人了”，换人才重新开始倒计时
+  relayFeedbackTimer: null,
 };
 
 function toast(text) {
@@ -237,6 +251,7 @@ function showEndText(text, cls) {
 
 // 时间到：先锁住输入，再通知后端记录失败
 async function onTimeout() {
+  if (state.mode === "relay") return; // 接力模式：后端自己判超时，下一次刷新就能看到
   if (state.status !== "playing" || state.sending) return;
   state.sending = true;
   setInputEnabled(false);
@@ -335,6 +350,7 @@ function stopRoomPolling() {
 }
 
 async function pollRoom() {
+  if (state.mode === "relay") return;
   const code = state.roomCode;
   const sid = state.currentId;
   if (!code) return;
@@ -386,6 +402,210 @@ function renderRoom(room) {
       chip.textContent = name; // 用 textContent 防止 XSS
       els.lobbyPlayers.appendChild(chip);
     }
+  }
+}
+
+/* =========================================================
+ * 接力模式
+ * ========================================================= */
+function selectedMode() {
+  return els.modeRelay.checked ? "relay" : "classic";
+}
+
+async function enterRelay(code) {
+  leaveRelay();
+  stopRoomPolling();
+  resetGameStatus();
+  closeMenu();
+  state.currentId = null;
+  renderSessions();
+
+  state.mode = "relay";
+  state.relayCode = code;
+  state.relayTurnKey = null;
+  els.name.textContent = `Relay ${code}`;
+  els.messages.hidden = true;
+  els.roomBar.hidden = false;
+  els.roomLabel.textContent = `Relay ${code}`;
+  els.boardLink.href = `/static/board.html?code=${code}`;
+  els.relayFeedback.textContent = "";
+
+  await pollRelay();
+  state.relayPollId = setInterval(pollRelay, RELAY_POLL_MS);
+}
+
+function leaveRelay() {
+  clearInterval(state.relayPollId);
+  state.relayPollId = null;
+  if (state.mode !== "relay") return;
+  state.mode = null;
+  state.relayCode = null;
+  els.relay.hidden = true;
+  els.messages.hidden = false;
+  els.roomBar.hidden = true;
+  els.lobby.hidden = true;
+  els.input.placeholder = "Type a word that starts with the last letter…";
+  document.title = "WordChain";
+}
+
+async function pollRelay() {
+  const code = state.relayCode;
+  if (!code || state.sending) return;
+  try {
+    const s = await api.relayState(code);
+    if (state.relayCode !== code) return; // 已经离开这个房间了
+    renderRelay(s);
+  } catch (e) {
+    console.warn("Relay poll failed:", e.message); // 偶尔失败不打扰玩家，下次再试
+  }
+}
+
+function relayFeedback(text, ok) {
+  els.relayFeedback.textContent = text;
+  els.relayFeedback.className = "relay-feedback " + (ok ? "ok" : "bad");
+  clearTimeout(state.relayFeedbackTimer);
+  state.relayFeedbackTimer = setTimeout(() => (els.relayFeedback.textContent = ""), 4000);
+}
+
+function renderRelay(s) {
+  const alive = s.players.filter((p) => p.alive).length;
+  const n = s.players.length;
+  const last = s.chain.length ? s.chain[s.chain.length - 1].word : "";
+
+  // ---------- 房间栏 ----------
+  els.roomStatus.textContent =
+    s.status === "waiting" ? `Waiting · ${n} player${n === 1 ? "" : "s"}` :
+    s.status === "playing" ? `Live · ${alive} of ${n} left` : `Ended · ${n} players`;
+  els.roomStatus.className = "room-status " + s.status;
+  els.btnStart.hidden = !(s.is_host && s.status === "waiting");
+  els.btnEnd.hidden = !(s.is_host && s.status === "playing");
+
+  // ---------- 等待大厅 ----------
+  els.lobby.hidden = s.status !== "waiting";
+  if (s.status === "waiting") {
+    els.lobbyText.textContent = s.is_host
+      ? `You're the host. Share the code ${s.code}, then click Start (at least 2 players).`
+      : `Waiting for the host to start the relay… Share the code ${s.code}!`;
+    els.lobbyPlayers.innerHTML = "";
+    for (const p of s.players) {
+      const chip = document.createElement("span");
+      chip.className = "player-chip";
+      chip.textContent = p.nickname + (p.is_me ? " (you)" : ""); // textContent 防止 XSS
+      els.lobbyPlayers.appendChild(chip);
+    }
+  }
+
+  // ---------- 接力面板 ----------
+  els.relay.hidden = s.status === "waiting";
+
+  let banner = "";
+  let cls = "";
+  if (s.status === "finished") {
+    const meWon = s.players.some((p) => p.is_me && p.rank === 1 && p.alive);
+    banner = s.winner ? (meWon ? "🎉 You win the relay!" : `🏆 ${s.winner} wins the relay!`) : "🏁 The relay has ended";
+    cls = "done";
+  } else if (s.status === "playing") {
+    const letter = last ? last[last.length - 1] : "";
+    if (s.is_my_turn) { banner = `⏰ Your turn! A word starting with “${letter}”`; cls = "mine"; }
+    else if (!s.i_joined) banner = `👀 Watching · ${s.current_nickname} is playing`;
+    else if (!s.i_am_alive) banner = `You're out — watching · ${s.current_nickname} is playing`;
+    else banner = `Waiting for ${s.current_nickname}… next letter “${letter}”`;
+  }
+  els.relayBanner.textContent = banner;
+  els.relayBanner.className = "relay-banner " + cls;
+
+  // 整条链：apple → egg → goat，最后一个词高亮、最后一个字母加粗
+  els.relayChain.innerHTML = "";
+  s.chain.forEach((c, i) => {
+    if (i > 0) {
+      const arrow = document.createElement("span");
+      arrow.className = "chain-arrow";
+      arrow.textContent = "→";
+      els.relayChain.appendChild(arrow);
+    }
+    const chip = document.createElement("span");
+    chip.className = "chain-word" + (i === s.chain.length - 1 ? " last" : "");
+    if (i === s.chain.length - 1 && s.status === "playing") {
+      chip.append(c.word.slice(0, -1));
+      const b = document.createElement("b");
+      b.className = "last-letter";
+      b.textContent = c.word.slice(-1);
+      chip.appendChild(b);
+    } else {
+      chip.textContent = c.word;
+    }
+    const by = document.createElement("small");
+    by.textContent = c.by;
+    chip.appendChild(by);
+    els.relayChain.appendChild(chip);
+  });
+  els.relayChain.scrollLeft = els.relayChain.scrollWidth; // 链很长时，自动滚到最新的词
+
+  // 玩家队伍：比赛中按排队顺序，结束后按排名
+  const players = s.status === "finished"
+    ? [...s.players].sort((a, b) => (a.rank ?? 99) - (b.rank ?? 99))
+    : s.players;
+  els.relayPlayers.innerHTML = "";
+  for (const p of players) {
+    const li = document.createElement("li");
+    li.className = "relay-player" + (p.is_turn ? " turn" : "") + (p.alive ? "" : " out") + (p.is_me ? " me" : "");
+    const name = document.createElement("span");
+    name.className = "rp-name";
+    const medal = p.rank === 1 ? "🥇 " : p.rank === 2 ? "🥈 " : p.rank === 3 ? "🥉 " : p.rank ? `#${p.rank} ` : "";
+    name.textContent = medal + p.nickname + (p.is_me ? " (you)" : "");
+    li.appendChild(name);
+    if (p.late) {
+      const late = document.createElement("span");
+      late.className = "late-badge";
+      late.textContent = "Late";
+      li.appendChild(late);
+    }
+    const info = document.createElement("span");
+    info.className = "rp-info";
+    info.textContent = p.alive ? `${p.words} word${p.words === 1 ? "" : "s"}` : `Out · ${p.out_reason || ""}`;
+    li.appendChild(info);
+    els.relayPlayers.appendChild(li);
+  }
+
+  // ---------- 倒计时 ----------
+  state.turnLimit = s.seconds;
+  state.rounds = s.status === "waiting" ? null : s.chain.length - 1;
+  els.progress.textContent = s.status === "waiting" ? "" : `${Math.max(0, s.chain.length - 1)} words`;
+  if (s.status === "playing") {
+    const key = `${s.current_nickname}|${s.chain.length}|${alive}`;
+    const newDeadline = Date.now() + (s.seconds_left ?? s.seconds) * 1000;
+    // 换人了，或者和服务器差了 1 秒以上，才重新开始倒计时，避免圆环每秒跳一下
+    if (key !== state.relayTurnKey || !state.timerId || Math.abs(state.deadline - newDeadline) > 1000) {
+      state.relayTurnKey = key;
+      startTimer(s.seconds_left ?? s.seconds);
+    }
+  } else {
+    showEndText(s.status === "waiting" ? "⏳ Waiting" : "🏁 Finished", s.status === "finished" ? "done" : "");
+  }
+
+  // ---------- 输入框：只有轮到你才能用 ----------
+  state.status = s.status === "playing" && s.is_my_turn ? "playing" : s.status;
+  if (els.input.disabled === s.is_my_turn) setInputEnabled(s.is_my_turn); // 状态变了才改，避免每秒抢焦点
+  els.input.placeholder = s.is_my_turn
+    ? `Your turn! A word starting with “${last.slice(-1)}”…`
+    : s.status === "playing" ? `Waiting for ${s.current_nickname}…` : "Relay is not running";
+  document.title = s.is_my_turn ? "⏰ Your turn! · WordChain" : "WordChain";
+}
+
+async function sendRelay(text) {
+  const code = state.relayCode;
+  state.sending = true;
+  els.input.value = "";
+  setInputEnabled(false);
+  try {
+    const res = await api.relayWord(code, text);
+    relayFeedback(res.message, res.ok);
+    renderRelay(res.state);
+  } catch (e) {
+    toast(e.message);
+    await pollRelay();
+  } finally {
+    state.sending = false;
   }
 }
 
@@ -546,6 +766,7 @@ async function newSession() {
   try {
     const s = await api.createSession(readSettings());
     closeMenu(); // 手机上：开始游戏后收起菜单
+    leaveRelay();
     stopRoomPolling();
     resetGameStatus();
     state.sessions.unshift({ id: s.id, name: s.name, created_at: s.created_at });
@@ -578,7 +799,15 @@ async function onJoinClick() {
   const nickname = readNickname();
   if (!nickname) return;
   setRoomButtonsDisabled(true);
-  try { await joinRoom(code, nickname); }
+  try {
+    const room = await api.getRoom(code); // 先看这个房间是普通模式还是接力
+    if (room.mode === "relay") {
+      await api.relayJoin(code, nickname);
+      await enterRelay(code);
+    } else {
+      await joinRoom(code, nickname);
+    }
+  }
   catch (e) { toast(e.message); }
   finally { setRoomButtonsDisabled(false); }
 }
@@ -588,15 +817,22 @@ async function onCreateRoomClick() {
   if (!nickname) return;
   setRoomButtonsDisabled(true);
   try {
-    const room = await api.createRoom(readSettings());
+    const mode = selectedMode();
+    const room = await api.createRoom({ ...readSettings(), mode });
     els.roomCodeInput.value = room.code;
-    await joinRoom(room.code, nickname); // 房主也加入，一起玩
+    if (mode === "relay") {
+      await api.relayJoin(room.code, nickname); // 房主也加入，一起玩
+      await enterRelay(room.code);
+    } else {
+      await joinRoom(room.code, nickname); // 房主也加入，一起玩
+    }
   } catch (e) { toast(e.message); }
   finally { setRoomButtonsDisabled(false); }
 }
 
 async function openSession(id) {
   closeMenu(); // 手机上：选好游戏后收起菜单
+  leaveRelay();
   stopRoomPolling();
   resetGameStatus();
   state.currentId = id;
@@ -639,6 +875,10 @@ async function removeSession(id) {
 
 async function send() {
   const text = els.input.value.trim();
+  if (state.mode === "relay") {
+    if (text && !state.sending) await sendRelay(text);
+    return;
+  }
   if (!text || !state.currentId || state.sending || state.status !== "playing") return;
   state.sending = true;
   els.input.value = "";
@@ -663,8 +903,13 @@ async function send() {
 async function onStartClick() {
   els.btnStart.disabled = true;
   try {
-    await api.startRoom(state.roomCode);
-    await pollRoom(); // 马上刷新一次，房主自己的游戏也立刻开始
+    if (state.mode === "relay") {
+      await api.startRoom(state.relayCode);
+      await pollRelay();
+    } else {
+      await api.startRoom(state.roomCode);
+      await pollRoom(); // 马上刷新一次，房主自己的游戏也立刻开始
+    }
   } catch (e) { toast(e.message); }
   finally { els.btnStart.disabled = false; }
 }
@@ -673,8 +918,13 @@ async function onEndClick() {
   if (!(await confirmDialog("End the game for everyone? No one else will be able to join.", "End game", true))) return;
   els.btnEnd.disabled = true;
   try {
-    await api.endRoom(state.roomCode);
-    await pollRoom();
+    if (state.mode === "relay") {
+      await api.endRoom(state.relayCode);
+      await pollRelay();
+    } else {
+      await api.endRoom(state.roomCode);
+      await pollRoom();
+    }
   } catch (e) { toast(e.message); }
   finally { els.btnEnd.disabled = false; }
 }

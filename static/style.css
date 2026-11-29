@@ -301,6 +301,67 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
   .timer-ring.warn { animation: none; }
 }
 
+/* ---------- 房间模式选择 ---------- */
+.mode-switch { display: flex; gap: 6px; }
+.mode-switch label {
+  flex: 1; display: flex; align-items: center; justify-content: center; gap: 4px;
+  padding: 6px; border-radius: 6px; border: 1px solid var(--border);
+  font-size: 12px; color: var(--muted); cursor: pointer;
+  white-space: nowrap; /* 图标和文字保持在同一行 */
+}
+.mode-switch input { accent-color: var(--accent); }
+.mode-switch label:has(input:checked) { border-color: var(--accent); color: var(--text); background: var(--bg); }
+.mode-hint { font-size: 11px; color: var(--muted); line-height: 1.5; }
+.mode-hint b { color: var(--text); font-weight: 600; }
+
+/* ---------- 接力模式 ---------- */
+.messages[hidden], .relay[hidden] { display: none; }
+.relay {
+  flex: 1; overflow-y: auto; padding: 20px;
+  display: flex; flex-direction: column; gap: 12px;
+}
+.relay-banner {
+  padding: 12px 14px; border-radius: 10px; background: var(--panel-2);
+  font-size: 15px; font-weight: 600; line-height: 1.5;
+}
+.relay-banner.mine { background: var(--accent); color: #fff; animation: pulse-banner 1.2s ease-in-out infinite; }
+.relay-banner.done { background: var(--panel-2); color: var(--success); }
+@keyframes pulse-banner { 50% { filter: brightness(1.15); } }
+.relay-feedback { min-height: 20px; font-size: 13px; }
+.relay-feedback.ok { color: var(--success); }
+.relay-feedback.bad { color: var(--danger); }
+.relay-section-title { font-size: 12px; color: var(--muted); }
+.relay-chain {
+  display: flex; align-items: center; gap: 6px;
+  overflow-x: auto; padding-bottom: 6px; /* 链很长时横向滚动 */
+}
+.chain-word {
+  flex-shrink: 0; display: inline-flex; flex-direction: column; align-items: center;
+  padding: 6px 12px; border-radius: 10px; background: var(--panel-2);
+  font-size: 15px; line-height: 1.2;
+}
+.chain-word small { font-size: 10px; color: var(--muted); margin-top: 2px; }
+.chain-word.last { background: var(--accent); color: #fff; }
+.chain-word.last small { color: rgba(255, 255, 255, .75); }
+.last-letter { text-decoration: underline; text-underline-offset: 3px; }
+.chain-arrow { color: var(--muted); flex-shrink: 0; }
+.relay-players { list-style: none; display: flex; flex-direction: column; gap: 6px; }
+.relay-player {
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 12px; border-radius: 8px; background: var(--panel-2);
+  border: 1px solid transparent; font-size: 14px;
+}
+.relay-player.turn { border-color: var(--accent); }
+.relay-player.turn .rp-name::before { content: "▶ "; color: var(--accent-2); }
+.relay-player.me .rp-name { font-weight: 600; }
+.relay-player.out { opacity: .55; }
+.relay-player.out .rp-name { text-decoration: line-through; }
+.rp-info { margin-left: auto; font-size: 12px; color: var(--muted); text-align: right; }
+
+@media (prefers-reduced-motion: reduce) {
+  .relay-banner.mine { animation: none; }
+}
+
 /* 电脑上不显示手机专用的按钮 */
 .btn-menu, .btn-close-menu { display: none; }
 .backdrop[hidden] { display: none; }
@@ -376,6 +437,7 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); ou
   .results-table { font-size: 13px; }
   .results-table th, .results-table td { padding: 6px 4px; }
   .messages { padding: 14px 12px; gap: 12px; }
+  .relay { padding: 12px; }
   .msg { max-width: 92%; }
 
   /* 输入框：16px 以上，iPhone 点输入框时才不会自动放大页面 */

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
 <title>WordChain</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🔗</text></svg>" />
-<link rel="stylesheet" href="/static/style.css?v=11" />
+<link rel="stylesheet" href="/static/style.css?v=13" />
 </head>
 <body>
 <div class="app">
@@ -31,6 +31,14 @@
       <div class="room-join">
         <input id="roomCodeInput" placeholder="Code" maxlength="4" autocomplete="off" />
         <button class="btn-join" id="btnJoinRoom">Join</button>
+      </div>
+      <div class="mode-switch" role="radiogroup" aria-label="Room mode">
+        <label><input type="radio" name="roomMode" id="modeClassic" value="classic" checked /> 🏁 Race</label>
+        <label><input type="radio" name="roomMode" id="modeRelay" value="relay" /> 🔁 Relay</label>
+      </div>
+      <div class="mode-hint">
+        <b>Race:</b> everyone plays their own chain with the AI. The longest chain wins.<br />
+        <b>Relay:</b> take turns on one shared chain. The last one standing wins.
       </div>
       <button class="btn-secondary" id="btnCreateRoom">🏠 Create room</button>
     </div>
@@ -90,6 +98,16 @@
       </table>
     </div>
 
+    <!-- 接力模式：整条链 + 玩家队伍 -->
+    <div class="relay" id="relay" hidden>
+      <div class="relay-banner" id="relayBanner"></div>
+      <div class="relay-feedback" id="relayFeedback" aria-live="polite"></div>
+      <div class="relay-section-title">Chain</div>
+      <div class="relay-chain" id="relayChain"></div>
+      <div class="relay-section-title">Players</div>
+      <ol class="relay-players" id="relayPlayers"></ol>
+    </div>
+
     <div class="messages" id="messages">
       <div class="welcome">
         <div class="big">🔤</div>
@@ -111,8 +129,10 @@
     <h4>🎮 How to play</h4>
     <p>The AI starts with a word, like “apple”. Reply with a word that starts with its last letter (“egg”), then the AI continues from your word’s last letter (“goat”), and so on. Each word must be a real English word, at least 3 letters long, and can only be used once per game.</p>
     <p>Answer before the timer runs out. Keep the chain going for enough rounds and you win!</p>
-    <h4>🏠 Classroom rooms</h4>
-    <p>The host creates a room and shares the 4-letter code. Everyone joins with a nickname, the host clicks Start, and the leaderboard shows who lasts the longest.</p>
+    <h4>🏁 Race mode</h4>
+    <p>The host creates a room and shares the 4-letter code. Everyone joins with a nickname and plays their own chain with the AI. The host clicks Start, and the leaderboard shows who lasts the longest.</p>
+    <h4>🔁 Relay mode</h4>
+    <p>The whole class shares one chain and takes turns. One wrong word or running out of time and you are out. The last player standing wins!</p>
     <h4>✨ Features</h4>
     <ul>
       <li><b>Instant rule checks:</b> wrong first letters, made-up words and repeats are caught right away</li>
@@ -137,6 +157,6 @@
   </div>
 </div>
 
-<script src="/static/app.js?v=11"></script>
+<script src="/static/app.js?v=13"></script>
 </body>
 </html>
