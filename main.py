@@ -7,6 +7,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
+from typing import Literal
 
 import anthropic
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -42,6 +43,8 @@ ROOM_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # 去掉了容易看错�
 ROOM_CODE_LENGTH = 4
 # 用来“算出”房间游戏 ID 的命名空间：同一个人在同一个房间，算出来的 ID 永远一样
 ROOM_GAME_NAMESPACE = uuid.UUID("6f1c2b8e-3d4a-4f5b-9c7d-1e2f3a4b5c6d")
+RELAY_MIN_PLAYERS = 2   # 接力模式至少几个人才能开始
+RELAY_SAVE_RETRIES = 3  # 两人同时提交时，最多重试几次
 
 
 def utc_now_iso() -> str:
@@ -76,9 +79,14 @@ class OkResponse(BaseModel):
 
 
 class NewGameRequest(BaseModel):
-    """新建单人游戏 / 创建房间时的设置，Field 会自动检查范围"""
+    """新建单人游戏时的设置，Field 会自动检查范围"""
     rounds: int = Field(DEFAULT_WIN_ROUNDS, ge=3, le=50)
     seconds: int = Field(DEFAULT_TURN_LIMIT, ge=5, le=60)
+
+
+class NewRoomRequest(NewGameRequest):
+    """创建房间：classic = 每人和 AI 玩；relay = 全班轮流接同一条链"""
+    mode: Literal["classic", "relay"] = "classic"
 
 
 class JoinRoomRequest(BaseModel):
@@ -108,12 +116,13 @@ class GameState(BaseModel):
 
 class RoomInfo(BaseModel):
     code: str
+    mode: str = "classic"       # "classic" / "relay"
     status: str                 # "waiting" / "playing" / "finished"
     rounds: int
     seconds: int
     is_host: bool               # 我是不是房主
     players: list[str]          # 已加入的昵称
-    my_game_id: str | None      # 我在这个房间的游戏 ID（还没加入就是 None）
+    my_game_id: str | None      # 我在这个房间的游戏 ID（接力模式没有）
 
 
 class LeaderboardRow(BaseModel):
@@ -130,6 +139,48 @@ class Leaderboard(BaseModel):
     status: str
     win_rounds: int
     rows: list[LeaderboardRow]
+
+
+# ---------- 接力模式的数据模型（发给浏览器的，已经去掉了玩家 ID） ----------
+class ChainWord(BaseModel):
+    word: str
+    by: str  # 谁接的，开局词是 "WordChain"
+
+
+class RelayPlayerView(BaseModel):
+    nickname: str
+    alive: bool
+    words: int                # 接对了几个词
+    late: bool
+    is_me: bool               # 这一行是不是我
+    is_turn: bool             # 现在是不是轮到他
+    out_reason: str | None    # 为什么被淘汰
+    rank: int | None          # 比赛结束后才有
+
+
+class RelayState(BaseModel):
+    code: str
+    status: str               # "waiting" / "playing" / "finished"
+    seconds: int
+    is_host: bool
+    i_joined: bool
+    i_am_alive: bool
+    is_my_turn: bool
+    current_nickname: str | None
+    seconds_left: float | None
+    winner: str | None
+    chain: list[ChainWord]
+    players: list[RelayPlayerView]
+
+
+class RelayWordRequest(BaseModel):
+    word: str = Field("", max_length=50)
+
+
+class RelayResult(BaseModel):
+    ok: bool        # 这个词对不对
+    message: str
+    state: RelayState
 
 
 # ---------- 玩家身份 ----------
@@ -347,18 +398,38 @@ def room_path(code: str) -> str:
     return os.path.join(ROOMS_DIR, f"{code}.json")
 
 
-def save_room(room: dict, new: bool = False) -> bool:
-    """保存房间。new=True 时，如果房间码已经存在就不覆盖，返回 False。"""
+def save_room(room: dict, new: bool = False, expected_version: int | None = None) -> bool:
+    """保存房间。
+    new=True：房间码已经存在就不覆盖，返回 False（防止撞码）。
+    expected_version：乐观锁。只有数据库里的版本号还是这个数，才允许保存，保存时版本号加 1；
+                      被别人抢先改过了就返回 False。"""
+    if expected_version is not None:
+        room["version"] = expected_version + 1
+
     if TABLE_NAME:
-        item = {k: to_dynamo(v) for k, v in room.items() if v is not None}
+        item = {}
+        for k, v in room.items():
+            if v is None:
+                continue
+            if k == "relay":
+                item[k] = json.dumps(v, ensure_ascii=False)  # 接力状态整个存成一段文字
+            else:
+                item[k] = to_dynamo(v)
         kwargs = {"Item": item}
         if new:
-            # 条件写入：只有这个房间码还不存在时才写，防止两个房间撞码
+            # 条件写入：只有这个房间码还不存在时才写
             kwargs["ConditionExpression"] = "attribute_not_exists(code)"
+        elif expected_version is not None:
+            # 条件写入：版本号没被别人改过才写
+            kwargs["ConditionExpression"] = "#v = :v"
+            kwargs["ExpressionAttributeNames"] = {"#v": "version"}
+            kwargs["ExpressionAttributeValues"] = {":v": expected_version}
         try:
             rooms_table.put_item(**kwargs)
             return True
         except rooms_table.meta.client.exceptions.ConditionalCheckFailedException:
+            if expected_version is not None:
+                room["version"] = expected_version  # 没存成功，版本号还原
             return False
         except Exception:
             logger.exception("DynamoDB put_item failed for room %s", room["code"])
@@ -367,6 +438,11 @@ def save_room(room: dict, new: bool = False) -> bool:
     path = room_path(room["code"])
     if new and os.path.exists(path):
         return False
+    if expected_version is not None and os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            if json.load(f).get("version", 0) != expected_version:
+                room["version"] = expected_version
+                return False
     with open(path, "w", encoding="utf-8") as f:
         json.dump(room, f, ensure_ascii=False, indent=2)
     return True
@@ -392,7 +468,10 @@ def load_room(code: str) -> dict:
             raise HTTPException(status_code=500, detail="Could not load the room. Please try again.")
         if not item:
             raise not_found
-        return {k: plain(v) for k, v in item.items()}
+        room = {k: plain(v) for k, v in item.items()}
+        if isinstance(room.get("relay"), str):
+            room["relay"] = json.loads(room["relay"])  # 把文字还原成接力状态
+        return room
 
     path = room_path(code)
     if not os.path.exists(path):
@@ -455,16 +534,24 @@ def room_game_id(code: str, player_id: str) -> str:
 
 
 def room_info(room: dict, player_id: str) -> dict:
-    games = list_room_games(room["code"])
-    my_id = room_game_id(room["code"], player_id)
+    mode = room.get("mode", "classic")
+    if mode == "relay":
+        players = [p["nickname"] for p in room["relay"]["players"]]
+        my_game_id = None
+    else:
+        games = list_room_games(room["code"])
+        my_id = room_game_id(room["code"], player_id)
+        players = [g["nickname"] for g in games]
+        my_game_id = my_id if any(g["id"] == my_id for g in games) else None
     return {
         "code": room["code"],
+        "mode": mode,
         "status": room["status"],
         "rounds": room["rounds"],
         "seconds": room["seconds"],
         "is_host": room["host_id"] == player_id,
-        "players": [g["nickname"] for g in games],
-        "my_game_id": my_id if any(g["id"] == my_id for g in games) else None,
+        "players": players,
+        "my_game_id": my_game_id,
     }
 
 
@@ -524,6 +611,142 @@ def activate_if_room_started(data: dict) -> None:
     data["messages"].append(start_message(data["used_words"][0], data["turn_limit"], data["win_rounds"]))
     save_session(data)
     logger.info("Room game %s activated in room %s", data["id"][:8], data["room_code"])
+
+
+# ---------- 接力模式 ----------
+def load_relay_room(code: str) -> dict:
+    room = load_room(code)
+    if room.get("mode") != "relay":
+        raise HTTPException(status_code=409, detail="This room is not a relay room.")
+    return room
+
+
+def relay_find_player(relay: dict, player_id: str) -> int | None:
+    for i, p in enumerate(relay["players"]):
+        if p["id"] == player_id:
+            return i
+    return None
+
+
+def relay_alive(relay: dict) -> list[int]:
+    return [i for i, p in enumerate(relay["players"]) if p["alive"]]
+
+
+def relay_next_alive(relay: dict, after: int) -> int | None:
+    """从第 after 个人往后找下一个还在场的人（到队尾就绕回队首）"""
+    n = len(relay["players"])
+    for step in range(1, n + 1):
+        j = (after + step) % n
+        if relay["players"][j]["alive"]:
+            return j
+    return None
+
+
+def relay_eliminate(relay: dict, index: int, reason: str, at: float) -> None:
+    p = relay["players"][index]
+    p["alive"] = False
+    p["out_at"] = at
+    p["out_reason"] = reason
+
+
+def relay_finish(room: dict, at: float) -> None:
+    """结束比赛：只剩一个人时，他就是赢家"""
+    relay = room["relay"]
+    alive = relay_alive(relay)
+    room["status"] = "finished"
+    room["ended_at"] = at
+    relay["turn_deadline"] = None
+    relay["winner"] = relay["players"][alive[0]]["nickname"] if len(alive) == 1 else None
+
+
+def relay_end_if_one_left(room: dict, at: float) -> bool:
+    if len(relay_alive(room["relay"])) <= 1:
+        relay_finish(room, at)
+        return True
+    return False
+
+
+def relay_advance_timeouts(room: dict, now: float) -> bool:
+    """懒更新：检查有没有人超时。超时就淘汰，轮到下一个人。
+    下一个人的截止时间 = 上一个截止时间 + 每回合秒数，所以大家同时掉线也会按顺序一个个判。"""
+    relay = room["relay"]
+    changed = False
+    while (room["status"] == "playing" and relay.get("turn_deadline")
+           and now > relay["turn_deadline"] + GRACE_SECONDS):
+        deadline = relay["turn_deadline"]
+        current = relay["current"]
+        relay_eliminate(relay, current, "Time's up", deadline)
+        logger.info("Relay %s: %s timed out", room["code"], relay["players"][current]["nickname"])
+        changed = True
+        if relay_end_if_one_left(room, deadline):
+            break
+        relay["current"] = relay_next_alive(relay, current)
+        relay["turn_deadline"] = deadline + room["seconds"]
+    return changed
+
+
+def relay_ranking(relay: dict) -> list[int]:
+    """排名：还在场的（赢家）在前，按接对的词数；被淘汰的按淘汰时间倒着排，越晚越前"""
+    players = relay["players"]
+    alive = sorted((i for i, p in enumerate(players) if p["alive"]), key=lambda i: -players[i]["words"])
+    out = sorted((i for i, p in enumerate(players) if not p["alive"]),
+                 key=lambda i: (-(players[i].get("out_at") or 0), -players[i]["words"]))
+    return alive + out
+
+
+def relay_view(room: dict, player_id: str, now: float) -> dict:
+    """发给浏览器的接力状态：去掉玩家 ID，只告诉你哪一行是你自己"""
+    relay = room["relay"]
+    players = relay["players"]
+    playing = room["status"] == "playing"
+    current = relay.get("current")
+    me = relay_find_player(relay, player_id)
+
+    ranks = {}
+    if room["status"] == "finished":
+        ranks = {i: r for r, i in enumerate(relay_ranking(relay), start=1)}
+
+    seconds_left = None
+    if playing and relay.get("turn_deadline"):
+        seconds_left = max(0.0, relay["turn_deadline"] - now)
+
+    return {
+        "code": room["code"],
+        "status": room["status"],
+        "seconds": room["seconds"],
+        "is_host": room["host_id"] == player_id,
+        "i_joined": me is not None,
+        "i_am_alive": me is not None and players[me]["alive"],
+        "is_my_turn": playing and me is not None and me == current,
+        "current_nickname": players[current]["nickname"] if playing and current is not None else None,
+        "seconds_left": seconds_left,
+        "winner": relay.get("winner"),
+        "chain": relay["chain"],
+        "players": [{
+            "nickname": p["nickname"],
+            "alive": p["alive"],
+            "words": p["words"],
+            "late": p.get("late", False),
+            "is_me": p["id"] == player_id,
+            "is_turn": playing and i == current,
+            "out_reason": p.get("out_reason"),
+            "rank": ranks.get(i),
+        } for i, p in enumerate(players)],
+    }
+
+
+def relay_update(code: str, change):
+    """乐观锁：读取房间 → 处理超时 → 做修改 → 带版本号保存。
+    被别人抢先改了就重新读取再做一次，最多重试几次。change(room, now) 可以返回任何结果。"""
+    for _ in range(RELAY_SAVE_RETRIES):
+        room = load_relay_room(code)
+        now = time.time()
+        relay_advance_timeouts(room, now)
+        result = change(room, now)
+        if save_room(room, expected_version=room.get("version", 0)):
+            return room, result, now
+        logger.info("Relay %s: version conflict, retrying", room["code"])
+    raise HTTPException(status_code=409, detail="Too many players moved at once. Please try again.")
 
 
 # ---------- AI ----------
@@ -751,43 +974,49 @@ def chat(sid: str, req: ChatRequest, player_id: str = Depends(get_player_id)):
                   f"Your turn: a word starting with '{ai_word[-1]}'.")
 
 
-# ---------- 接口：房间 ----------
+# ---------- 接口：房间（两种模式共用） ----------
 # 创建房间：创建的人就是房主
 @app.post("/api/rooms", response_model=RoomInfo)
-def create_room(req: NewGameRequest | None = None, player_id: str = Depends(get_player_id)):
-    settings = req or NewGameRequest()
+def create_room(req: NewRoomRequest | None = None, player_id: str = Depends(get_player_id)):
+    settings = req or NewRoomRequest()
     for _ in range(10):  # 万一随机到已经存在的房间码，就再换一个
         code = "".join(secrets.choice(ROOM_CODE_ALPHABET) for _ in range(ROOM_CODE_LENGTH))
         room = {
             "code": code,
             "host_id": player_id,
+            "mode": settings.mode,
             "status": "waiting",
             "rounds": settings.rounds,
             "seconds": settings.seconds,
+            "version": 0,
             "created_at": utc_now_iso(),
             "expires_at": int(time.time()) + ROOM_TTL_SECONDS,
         }
+        if settings.mode == "relay":
+            room["relay"] = {"players": [], "chain": [], "current": 0, "turn_deadline": None, "winner": None}
         if save_room(room, new=True):
             break
     else:
         raise HTTPException(status_code=503, detail="Could not create a room. Please try again.")
 
-    logger.info("Room %s created by player %s: %d rounds, %ds per turn",
-                code, short(player_id), settings.rounds, settings.seconds)
+    logger.info("Room %s (%s) created by player %s: %d rounds, %ds per turn",
+                code, settings.mode, short(player_id), settings.rounds, settings.seconds)
     return room_info(room, player_id)
 
 
-# 查看房间：状态、已加入的人、我是不是房主
+# 查看房间：模式、状态、已加入的人、我是不是房主
 @app.get("/api/rooms/{code}", response_model=RoomInfo)
 def get_room(code: str, player_id: str = Depends(get_player_id)):
     return room_info(load_room(code), player_id)
 
 
-# 加入房间：只要房间还没结束就能加入；已经加入过就回到原来那局
+# 加入房间（classic 模式）：只要房间还没结束就能加入；已经加入过就回到原来那局
 @app.post("/api/rooms/{code}/join", response_model=Session)
 def join_room(code: str, req: JoinRoomRequest, player_id: str = Depends(get_player_id)):
     room = load_room(code)
     code = room["code"]
+    if room.get("mode") == "relay":
+        raise HTTPException(status_code=409, detail="This is a relay room. Join it as a relay player.")
     gid = room_game_id(code, player_id)
 
     # 已经加入过：直接返回原来那局（每人只能玩一局）
@@ -843,6 +1072,27 @@ def join_room(code: str, req: JoinRoomRequest, player_id: str = Depends(get_play
 def start_room(code: str, player_id: str = Depends(get_player_id)):
     room = load_room(code)
     require_host(room, player_id)
+
+    if room.get("mode") == "relay":
+        def change(r, now):
+            if r["status"] != "waiting":
+                return
+            relay = r["relay"]
+            if len(relay["players"]) < RELAY_MIN_PLAYERS:
+                raise HTTPException(status_code=409,
+                                    detail=f"Relay needs at least {RELAY_MIN_PLAYERS} players to start.")
+            first_word = random.choice(START_WORDS)
+            r["status"] = "playing"
+            r["started_at"] = now
+            relay["chain"] = [{"word": first_word, "by": "WordChain"}]
+            relay["current"] = 0  # 从排在第一个的人开始
+            relay["turn_deadline"] = now + r["seconds"]
+            logger.info("Relay %s started with %d players, first word '%s'",
+                        r["code"], len(relay["players"]), first_word)
+
+        room, _, _ = relay_update(code, change)
+        return room_info(room, player_id)
+
     if room["status"] == "waiting":
         room["status"] = "playing"
         room["started_at"] = time.time()  # 所有人的第一回合都从这一刻开始
@@ -856,6 +1106,19 @@ def start_room(code: str, player_id: str = Depends(get_player_id)):
 def end_room(code: str, player_id: str = Depends(get_player_id)):
     room = load_room(code)
     require_host(room, player_id)
+
+    if room.get("mode") == "relay":
+        def change(r, now):
+            if r["status"] == "playing":
+                relay_finish(r, now)
+            elif r["status"] == "waiting":
+                r["status"] = "finished"
+                r["ended_at"] = now
+
+        room, _, _ = relay_update(code, change)
+        logger.info("Relay %s ended by host", room["code"])
+        return room_info(room, player_id)
+
     if room["status"] != "finished":
         room["status"] = "finished"
         room["ended_at"] = time.time()
@@ -869,6 +1132,23 @@ def end_room(code: str, player_id: str = Depends(get_player_id)):
 def leaderboard(code: str):
     room = load_room(code)
     now = time.time()
+
+    if room.get("mode") == "relay":
+        relay = room["relay"]
+        relay_advance_timeouts(room, now)  # 只是计算，不保存
+        rows = []
+        for rank, i in enumerate(relay_ranking(relay), start=1):
+            p = relay["players"][i]
+            if not p["alive"]:
+                status = "lost"
+            elif relay.get("winner") == p["nickname"]:
+                status = "won"
+            else:
+                status = "playing" if room["status"] != "waiting" else "waiting"
+            rows.append({"rank": rank, "nickname": p["nickname"], "status": status,
+                         "rounds": p["words"], "late": p.get("late", False), "seconds_used": None})
+        return {"code": room["code"], "status": room["status"], "win_rounds": 0, "rows": rows}
+
     rows = []
     for g in list_room_games(room["code"]):
         status = g["status"]
@@ -892,6 +1172,82 @@ def leaderboard(code: str):
         r["rank"] = i
 
     return {"code": room["code"], "status": room["status"], "win_rounds": room["rounds"], "rows": rows}
+
+
+# ---------- 接口：接力模式 ----------
+# 查看接力状态：前端每秒调用一次；顺便懒处理超时
+@app.get("/api/rooms/{code}/relay", response_model=RelayState)
+def relay_state(code: str, player_id: str = Depends(get_player_id)):
+    room = load_relay_room(code)
+    now = time.time()
+    if relay_advance_timeouts(room, now):
+        # 有人超时了：试着保存。被别人抢先保存了也没关系，重新读一次就是最新的
+        if not save_room(room, expected_version=room.get("version", 0)):
+            room = load_relay_room(code)
+            relay_advance_timeouts(room, now)
+    return relay_view(room, player_id, now)
+
+
+# 加入接力：比赛开始前排队；开始后也能加入，排到队伍最后，标记 Late
+@app.post("/api/rooms/{code}/relay/join", response_model=RelayState)
+def relay_join(code: str, req: JoinRoomRequest, player_id: str = Depends(get_player_id)):
+    nickname = req.nickname.strip()
+    if not nickname:
+        raise HTTPException(status_code=422, detail="Please enter a nickname.")
+
+    def change(room, now):
+        relay = room["relay"]
+        if relay_find_player(relay, player_id) is not None:
+            return  # 已经在队伍里了
+        if room["status"] == "finished":
+            raise HTTPException(status_code=409, detail="This room has ended.")
+        late = room["status"] == "playing"
+        relay["players"].append({"id": player_id, "nickname": nickname, "alive": True,
+                                 "words": 0, "late": late, "out_at": None, "out_reason": None})
+        logger.info("Relay %s: player %s joined as '%s'%s",
+                    room["code"], short(player_id), nickname, " (late)" if late else "")
+
+    room, _, now = relay_update(code, change)
+    return relay_view(room, player_id, now)
+
+
+# 提交单词：只有轮到的人能提交；答错一次就淘汰
+@app.post("/api/rooms/{code}/relay/word", response_model=RelayResult)
+def relay_word(code: str, req: RelayWordRequest, player_id: str = Depends(get_player_id)):
+    word = req.word.strip().lower()
+    if not word:
+        raise HTTPException(status_code=422, detail="Type a word first.")  # 空白不算答错
+
+    def change(room, now):
+        relay = room["relay"]
+        if room["status"] != "playing":
+            raise HTTPException(status_code=409, detail="The game is not running.")
+        me = relay_find_player(relay, player_id)
+        if me is None:
+            raise HTTPException(status_code=403, detail="Join the room first.")
+        if me != relay["current"]:
+            raise HTTPException(status_code=409, detail="It's not your turn.")
+
+        player = relay["players"][me]
+        used = [c["word"] for c in relay["chain"]]
+        error = check_word(word, used)
+        if error:
+            relay_eliminate(relay, me, error, now)
+            ok, message = False, f"Out! {error}"
+            logger.info("Relay %s: %s is out with '%s' (%s)", room["code"], player["nickname"], word, error)
+        else:
+            relay["chain"].append({"word": word, "by": player["nickname"]})
+            player["words"] += 1
+            ok, message = True, f"Nice! '{word}'"
+            logger.info("Relay %s: %s played '%s'", room["code"], player["nickname"], word)
+
+        if not relay_end_if_one_left(room, now):
+            relay["current"] = relay_next_alive(relay, me)
+            relay["turn_deadline"] = now + room["seconds"]  # 下一个人重新计时
+        return ok, message
+
+    room, (ok, message), now = relay_update(code, change)
+    return {"ok": ok, "message": message, "state": relay_view(room, player_id, now)}
 
 
 # Lambda 的入口：Mangum 把 Lambda 的请求翻译成 FastAPI 能懂的格式
