@@ -19,3 +19,6 @@ rooms/
 *.tfstate
 *.tfstate.*
 terraform.tfvars
+# Lambda 打包产物
+build/
+lambda.zip

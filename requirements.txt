@@ -1,4 +1,1 @@
-fastapi
-uvicorn
-anthropic
-mangum
+pytest
