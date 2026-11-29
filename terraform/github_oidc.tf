@@ -1,10 +1,33 @@
 # ---------- 让 GitHub Actions 用 OIDC 临时身份登录 AWS，不用存任何密钥 ----------
 
-# GitHub 仓库的全名：用户名/仓库名
-variable "github_repo" {
-  description = "可以部署的 GitHub 仓库"
+variable "github_owner" {
+  description = "GitHub 用户名"
   type        = string
-  default     = "limyooo/wordchain-game"
+  default     = "limyooo"
+}
+
+variable "github_repo_name" {
+  description = "GitHub 仓库名"
+  type        = string
+  default     = "wordchain-game"
+}
+
+# GitHub 2026 年 7 月起的新格式要用到数字 ID（名字可能被别人重新注册，数字 ID 不会）
+variable "github_owner_id" {
+  description = "GitHub 用户的数字 ID"
+  type        = string
+  default     = "230423770"
+}
+
+variable "github_repo_id" {
+  description = "GitHub 仓库的数字 ID"
+  type        = string
+  default     = "1460448427"
+}
+
+locals {
+  # 新格式：repo:用户名@用户ID/仓库名@仓库ID:ref:refs/heads/main
+  github_sub = "repo:${var.github_owner}@${var.github_owner_id}/${var.github_repo_name}@${var.github_repo_id}:ref:refs/heads/main"
 }
 
 # 告诉 AWS：信任 GitHub 签发的身份证明
@@ -30,11 +53,11 @@ data "aws_iam_policy_document" "github_assume" {
       values   = ["sts.amazonaws.com"]
     }
 
-    # 只允许这个仓库的 main 分支，别的仓库、别的分支都不行
+    # 只允许这个仓库（按数字 ID 认定）的 main 分支
     condition {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repo}:ref:refs/heads/main"]
+      values   = [local.github_sub]
     }
   }
 }
