@@ -1,8 +1,11 @@
 # 🔗 WordChain
- 
+
 [![CI/CD](https://github.com/limyooo/wordchain-game/actions/workflows/ci.yml/badge.svg)](https://github.com/limyooo/wordchain-game/actions/workflows/ci.yml)
- 
-An AI-powered English word chain game for the classroom, running serverless on AWS. Each word must start with the last letter of the previous one: **apple → egg → goat → tiger**. Play alone against an AI, race your classmates, or take turns on one shared chain.
+
+> **Final project for [Course name], Fall 2026, Northeastern University.**
+> Project plan, user stories, OKRs and architecture decisions: [docs/PLAN.md](docs/PLAN.md)
+
+An AI-powered English word chain game for the classroom, running serverless on AWS.
  
 **▶ Play now:** https://o0xmdjyec9.execute-api.us-east-2.amazonaws.com
  
