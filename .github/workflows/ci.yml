@@ -4,8 +4,8 @@ name: CI/CD
 on:
   push:
     branches: [main]
-  paths-ignore:
-    - "**.md" # 只改了 README 这类文档，不用测试和部署
+    paths-ignore:
+      - "**.md"
   pull_request:
     paths-ignore:
       - "**.md"
