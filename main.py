@@ -1232,9 +1232,10 @@ def relay_word(code: str, req: RelayWordRequest, player_id: str = Depends(get_pl
         used = [c["word"] for c in relay["chain"]]
         error = check_word(word, used)
         if error:
-            relay_eliminate(relay, me, error, now)
-            ok, message = False, f"Out! {error}"
-            logger.info("Relay %s: %s is out with '%s' (%s)", room["code"], player["nickname"], word, error)
+            reason = error.split(" Try")[0]  # 接力里答错就淘汰，去掉“再试一次”之类的话
+            relay_eliminate(relay, me, reason, now)
+            ok, message = False, f"Out! {reason}"
+            logger.info("Relay %s: %s is out with '%s' (%s)", room["code"], player["nickname"], word, reason)
         else:
             relay["chain"].append({"word": word, "by": player["nickname"]})
             player["words"] += 1
@@ -1248,7 +1249,6 @@ def relay_word(code: str, req: RelayWordRequest, player_id: str = Depends(get_pl
 
     room, (ok, message), now = relay_update(code, change)
     return {"ok": ok, "message": message, "state": relay_view(room, player_id, now)}
-
 
 # Lambda 的入口：Mangum 把 Lambda 的请求翻译成 FastAPI 能懂的格式
 handler = Mangum(app)
