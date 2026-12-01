@@ -2,7 +2,7 @@
 
 [![CI/CD](https://github.com/limyooo/wordchain-game/actions/workflows/ci.yml/badge.svg)](https://github.com/limyooo/wordchain-game/actions/workflows/ci.yml)
 
-> **Final project for [Course name], Fall 2026, Northeastern University.**
+> **Final project for [CSYE6225], Fall 2026, Northeastern University.**
 > Project plan, user stories, OKRs and architecture decisions: [docs/PLAN.md](docs/PLAN.md)
 
 An AI-powered English word chain game for the classroom, running serverless on AWS.
