@@ -1,107 +1,222 @@
 # 🔗 WordChain
-
-An AI-powered English word chain game. You and an AI partner take turns: each word must start with the last letter of the previous word. See how long you can keep the chain going!
-
-> **Example:** apple → **e**gg → **g**arden → **n**est → **t**iger …
-
-Built as a cloud computing course project: a FastAPI backend with Claude as the AI player, planned for serverless deployment on AWS with Terraform.
-
-## Features
-
-- **Rule checks in code:** every word (yours and the AI's) must
-  - contain letters only and be at least 3 letters long
-  - start with the last letter of the previous word
-  - be a real English word (checked against a dictionary)
-  - not repeat a word already used in the game
-- **Real AI partner:** Claude picks the next word; if it breaks a rule, the backend rejects it and asks again (up to 3 tries)
-- **Random opening word** for every new game
-- **Saved games:** game history is stored, so you can return to any game
-
+ 
+[![CI/CD](https://github.com/limyooo/wordchain-game/actions/workflows/ci.yml/badge.svg)](https://github.com/limyooo/wordchain-game/actions/workflows/ci.yml)
+ 
+An AI-powered English word chain game for the classroom, running serverless on AWS. Each word must start with the last letter of the previous one: **apple → egg → goat → tiger**. Play alone against an AI, race your classmates, or take turns on one shared chain.
+ 
+**▶ Play now:** https://o0xmdjyec9.execute-api.us-east-2.amazonaws.com
+ 
+Built as a cloud computing course project, following a proof of concept → MVP process, with all infrastructure in Terraform and automatic deployment from GitHub Actions.
+ 
+## Game modes
+ 
+| Mode | How it works | Who wins |
+| --- | --- | --- |
+| ✨ **Solo** | You and Claude take turns adding words | Survive the set number of rounds |
+| 🏁 **Race** | The host creates a room; everyone plays their own chain against the AI | Most rounds survived, then fastest time |
+| 🔁 **Relay** | The whole class takes turns on **one shared chain**. One wrong word or running out of time and you are out | Last player standing |
+ 
+### Rules
+ 
+- Letters only, at least 3 letters, a real English word (checked against a 370K-word dictionary)
+- Must start with the last letter of the previous word, and cannot repeat a word already in the chain
+- Every turn is timed, and the **server** enforces the timer so it cannot be bypassed in the browser
+- The AI's words go through exactly the same checks; if Claude invents a word or breaks a rule, it is rejected and asked again
+### Classroom features
+ 
+- **4-letter room codes** without look-alike characters (no `0 O 1 I L`)
+- **Waiting lobby**, host-only **Start** and **End**, late joiners welcome (marked *Late*)
+- **Live leaderboard** page for the projector, plus final results inside the game
+- **Works on phones**: drawer menu, keyboard-aware layout, the latest word always visible
+- **Anonymous players**: each browser gets a random player ID, so you only see your own games, with no sign-up needed
+## Architecture
+ 
+```mermaid
+flowchart LR
+    B[Browser] -->|HTTPS| G[API Gateway<br/>HTTP API + throttling]
+    G --> L[Lambda<br/>FastAPI via Mangum]
+    L -->|next word| C[Claude API]
+    L --> D1[(DynamoDB<br/>wordchain-sessions)]
+    L --> D2[(DynamoDB<br/>wordchain-rooms)]
+    L -. API key at startup .-> S[Secrets Manager]
+    L -. logs and metrics .-> W[CloudWatch]
+    W -->|alarms| N[SNS → email]
+    GH[GitHub Actions] -->|OIDC, 1-hour role| AWS[Terraform apply]
+```
+ 
+- **API Gateway** gives the game a public URL and throttles abuse (10 req/s, burst 20) before it reaches Lambda or Claude
+- **Lambda** runs the FastAPI app and serves the frontend; it only runs when there is a request
+- **DynamoDB** stores games and rooms, on-demand billing with TTL cleanup. A sparse index lists all games in a room for the leaderboard
+- **Secrets Manager** holds the Claude API key; it never appears in code, Terraform state or the repo
+- **CloudWatch + SNS** email an alert on Lambda errors, 5xx responses, p95 latency over 10 s and throttling
+- **GitHub Actions** tests every push and deploys `main` using short-lived OIDC credentials, with no stored AWS keys
+### How relay mode stays consistent
+ 
+- The whole relay (queue, chain, whose turn, deadline) lives in **one DynamoDB item** with a **version number**
+- Every write uses a **conditional put** (`version = :expected`), so two players submitting at the same moment cannot overwrite each other. The loser re-reads and retries (optimistic locking)
+- There is no always-running timer in a serverless app, so **timeouts are processed lazily** on the next request. The next deadline is `previous deadline + turn length`, so even if everyone disconnects, players time out one by one in the right order
 ## Tech stack
-
+ 
 | Layer | Technology |
 | --- | --- |
-| Backend | Python, FastAPI, Uvicorn |
+| Backend | Python 3.12, FastAPI, Mangum, Pydantic |
 | AI | Claude API (`claude-haiku-5-5`) via the `anthropic` SDK |
-| Frontend | HTML, CSS, vanilla JavaScript |
-| Dictionary | [dwyl/english-words](https://github.com/dwyl/english-words) (`words_alpha.txt`) |
-| Storage | Local JSON files (moving to DynamoDB) |
-
+| Frontend | HTML, CSS, vanilla JavaScript (no build step) |
+| Cloud | AWS Lambda, API Gateway, DynamoDB, Secrets Manager, CloudWatch, SNS, S3, IAM |
+| Infrastructure as code | Terraform with S3 remote state and native locking |
+| CI/CD | GitHub Actions with OIDC |
+| Tests | pytest, FastAPI `TestClient` |
+ 
+## Project structure
+ 
+```
+wordchain-game/
+├── main.py                 # FastAPI app: rules, AI, storage, solo, race and relay endpoints
+├── words.txt               # English dictionary, one word per line
+├── requirements.txt        # Runtime dependencies (packaged into Lambda)
+├── requirements-dev.txt    # Development dependencies (pytest)
+├── build.sh                # Packages Linux dependencies and code into lambda.zip
+├── static/
+│   ├── index.html          # Game page
+│   ├── app.js              # Game logic, rooms, relay, timers, mobile keyboard handling
+│   ├── style.css
+│   ├── board.html          # Projector leaderboard
+│   └── board.js
+├── tests/
+│   ├── test_rules.py       # Word rules
+│   ├── test_api.py         # Solo and race flows
+│   └── test_relay.py       # Relay turns, eliminations, timeouts, optimistic locking
+├── terraform/
+│   ├── main.tf             # Provider and S3 backend
+│   ├── lambda.tf           # Lambda, IAM role and least-privilege policies, log group
+│   ├── api.tf              # API Gateway with throttling
+│   ├── dynamodb.tf         # Sessions and rooms tables, indexes, TTL
+│   ├── secrets.tf          # Secret container (value set separately)
+│   ├── monitoring.tf       # SNS, CloudWatch alarms, monthly budget
+│   ├── github_oidc.tf      # OIDC provider and deploy role for GitHub Actions
+│   ├── variables.tf
+│   └── outputs.tf
+└── .github/workflows/ci.yml  # Test, Terraform checks, deploy
+```
+ 
 ## Run locally
-
-**Requirements:** Python 3.11+ and a Claude API key from the [Claude Console](https://platform.claude.com).
-
+ 
+Requires Python 3.11+. Locally the app stores games in `sessions/` and `rooms/` folders instead of DynamoDB.
+ 
 ```bash
-# 1. Clone the repo
-git clone https://github.com/limyooo/wordchain.git
-cd wordchain
-
-# 2. Create a virtual environment and install dependencies
+git clone https://github.com/limyooo/wordchain-game.git
+cd wordchain-game
+ 
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-
-# 3. Set your API key (never commit it)
+pip install -r requirements.txt -r requirements-dev.txt
+ 
+# Needed for solo and race modes (the AI player). Relay mode works without it.
 export ANTHROPIC_API_KEY="your-key-here"
-
-# 4. Start the server
+ 
 python main.py
 ```
-
-Open http://localhost:8000 and click **New game**.
-
-The dictionary file `words.txt` is included in the repo. If it is missing, download it with:
-
+ 
+Open http://localhost:8000. Interactive API docs are at http://localhost:8000/docs.
+ 
+To test rooms on one computer, use different browsers (for example Chrome, a Chrome incognito window and Safari). Each browser is a different player; multiple incognito windows of the same browser share one player.
+ 
+## Tests
+ 
 ```bash
-curl -o words.txt https://raw.githubusercontent.com/dwyl/english-words/master/words_alpha.txt
+pytest -v
 ```
-
-## API
-
-| Method | Endpoint | Description |
-| --- | --- | --- |
-| `GET` | `/api/sessions` | List games, newest first |
-| `POST` | `/api/sessions` | Start a new game with a random opening word |
-| `DELETE` | `/api/sessions/{id}` | Delete a game |
-| `GET` | `/api/sessions/{id}/messages` | Get a game's messages |
-| `POST` | `/api/sessions/{id}/chat` | Send a word, get the AI's reply. Body: `{"message": "egg"}` |
-
-Interactive API docs are available at http://localhost:8000/docs.
-
-## Project structure
-
+ 
+26 tests run in about 1.5 seconds. They use a fake AI and a fresh temporary folder per test, so they are free, offline and independent.
+ 
+## Deployment
+ 
+### Every change: just push
+ 
+Pushing to `main` runs `.github/workflows/ci.yml`:
+ 
+1. **test**: install dependencies and run `pytest`
+2. **terraform-check**: `terraform fmt -check` and `terraform validate`
+3. **deploy** (only on `main`, only if both pass): log in to AWS with OIDC, run `build.sh`, `terraform plan -out`, `terraform apply`, then a smoke test that opens the site
+Do not run `terraform apply` from a laptop for normal changes. GitHub's version of the code is the source of truth, and a local apply that is not pushed will be overwritten by the next deploy.
+ 
+### First-time setup
+ 
+These steps create the foundations the pipeline depends on, so they are done once from a laptop.
+ 
+1. **Log in to AWS** with the AWS CLI (`aws login`) and install Terraform 1.10+
+2. **Create the state bucket** (Terraform cannot create the bucket that stores its own state):
+```bash
+aws s3api create-bucket --bucket <state-bucket> --region us-east-2 \
+  --create-bucket-configuration LocationConstraint=us-east-2
+aws s3api put-bucket-versioning --bucket <state-bucket> --versioning-configuration Status=Enabled
+aws s3api put-public-access-block --bucket <state-bucket> \
+  --public-access-block-configuration BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
 ```
-wordchain/
-├── main.py            # FastAPI app: game rules, AI, storage, endpoints
-├── words.txt          # English dictionary (one word per line)
-├── requirements.txt   # Python dependencies
-├── static/
-│   ├── index.html     # Game page
-│   ├── app.js         # Frontend logic
-│   └── style.css      # Styles
-└── sessions/          # Saved games (local only, not committed)
+   Then set the bucket name in the `backend "s3"` block of `terraform/main.tf`.
+3. **Set your values** in `terraform/github_oidc.tf` (GitHub owner, repository, and their numeric IDs from `https://api.github.com/repos/<owner>/<repo>`) and create `terraform/terraform.tfvars`:
+```hcl
+alert_email = "you@example.com"
 ```
-
-## Roadmap
-
-**Proof of concept**
-- [x] Playable game with rule checks and a real AI partner
-- [ ] Package the backend for AWS Lambda
-- [ ] Provision infrastructure with Terraform
-- [ ] Store the API key in AWS Secrets Manager
-
-**Minimum viable product**
-- [ ] Move game storage from local files to DynamoDB
-- [ ] Serve the frontend from S3 + CloudFront
-- [ ] CI/CD with GitHub Actions
-- [ ] CloudWatch alarms and LLM cost tracking
-- [ ] Request throttling in API Gateway
-
-**Stretch goals**
-- [ ] Hints and word definitions
-- [ ] Vocabulary list of new words after each game
-- [ ] Difficulty levels
-
+4. **Deploy once locally**:
+```bash
+./build.sh
+cd terraform
+terraform init
+terraform apply
+```
+5. **Store the Claude API key** without it appearing in your shell history:
+```bash
+read -s KEY
+aws secretsmanager put-secret-value --secret-id wordchain/anthropic-api-key --secret-string "$KEY"
+unset KEY
+```
+6. **Confirm the alert email**: click the link in the "AWS Notification - Subscription Confirmation" email
+7. **Add GitHub repository secrets** (Settings → Secrets and variables → Actions):
+   - `AWS_DEPLOY_ROLE_ARN`: the `github_deploy_role_arn` Terraform output
+   - `ALERT_EMAIL`: the same email as in `terraform.tfvars`
+From then on, every push to `main` deploys automatically.
+ 
+## Monitoring and cost
+ 
+| Alarm | Fires when |
+| --- | --- |
+| Lambda errors | Any Lambda crash, init failure or timeout in 5 minutes |
+| API 5xx | 3 or more server errors in 5 minutes |
+| Slow responses | p95 Lambda duration over 10 seconds |
+| Lambda throttles | Any request rejected for concurrency |
+| Monthly budget | AWS spend passes 80% of $5, or is forecast to exceed it |
+ 
+Every request, game event and Claude call is logged in CloudWatch, including Claude latency and token usage. Claude costs about $0.0001 per turn with Haiku. Lambda, API Gateway and DynamoDB are pay-per-request, so an idle game costs almost nothing.
+ 
+## Measurements
+ 
+| What | Result |
+| --- | --- |
+| Lambda cold start | ~6 s (loading Python packages and the 370K-word dictionary) |
+| Warm requests | 1–5 ms |
+| Memory | ~231 MB of 512 MB |
+| Test suite | 26 tests in ~1.5 s |
+| CI checks | ~20 s |
+| Full deploy | 1–3 minutes |
+ 
 ## Security
-
-The Claude API key is read from the `ANTHROPIC_API_KEY` environment variable and is never stored in the code. `.gitignore` excludes `.env`, `.idea/`, `.venv/` and `sessions/`.
+ 
+- The Claude key lives only in Secrets Manager; Terraform creates the secret but never sees its value
+- The Lambda role can only write logs, read that one secret, and run four operations on the two tables
+- GitHub Actions uses OIDC: no long-lived AWS keys are stored anywhere, and only `main` of this repository can assume the deploy role
+- Player IDs are never sent to other players' browsers, and players get a 404 for games that are not theirs
+- All user text is rendered with `textContent` to prevent XSS
+## Known limitations and next steps
+ 
+- The deploy role currently has administrator access, restricted to this repository's `main` branch; it could be narrowed to least privilege
+- Rooms use polling (1–2 s). WebSockets would cut latency and request count
+- Anonymous IDs are per browser. Accounts (for example Amazon Cognito) would let players keep history across devices
+- The `execute-api` URL may be slow or unreliable from mainland China
+- Ideas: hints and word definitions, a vocabulary list after each game, difficulty levels, CI caching for faster deploys
+## Credits
+ 
+The original session-management skeleton (list, create, delete and load sessions, and the chat page) was built while following a FastAPI course. The word chain rules, AI integration, rooms and relay mode, cloud architecture, Terraform, monitoring, tests and CI/CD were designed and built for this project.
+ 
+Dictionary: [dwyl/english-words](https://github.com/dwyl/english-words).
+ 

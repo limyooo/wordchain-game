@@ -4,8 +4,11 @@ name: CI/CD
 on:
   push:
     branches: [main]
+  paths-ignore:
+    - "**.md" # 只改了 README 这类文档，不用测试和部署
   pull_request:
-
+    paths-ignore:
+      - "**.md"
 jobs:
   # ---------- 任务 1：跑 Python 测试 ----------
   test:
