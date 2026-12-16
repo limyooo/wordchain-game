@@ -1,4 +1,4 @@
-> **Final project for CSYE 6225, Fall 2026, Northeastern University.** Project plan, user stories, OKRs and architecture decisions: [docs/PLAN.md](docs/PLAN.md)
+
 # 🔗 WordChain
 
 [![CI/CD](https://github.com/limyooo/wordchain-game/actions/workflows/ci.yml/badge.svg)](https://github.com/limyooo/wordchain-game/actions/workflows/ci.yml)
