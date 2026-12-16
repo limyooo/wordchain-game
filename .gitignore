@@ -22,3 +22,11 @@ terraform.tfvars
 # Lambda 打包产物
 build/
 lambda.zip
+
+.venv/
+__pycache__/
+build/
+*.zip
+terraform/.terraform/
+*.tfstate*
+terraform.tfvars
